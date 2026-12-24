@@ -19,7 +19,7 @@ name: private-image
 #   adds container packaging (Dockerfile, .dockerignore, docker/entrypoint.sh).
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "7,22,37,52 * * * *"
   push:
     branches: [image]
   workflow_dispatch:
