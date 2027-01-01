@@ -1,5 +1,81 @@
 # Changelog
 
+## 3.1.0 - 2026-12-31
+
+The stable release after 3.0.2, the same as
+[3.1.0-beta.1](https://github.com/Erfan-XRay/Kariz/blob/main/CHANGELOG.md#310-beta1---2026-12-31), where every
+change is described in full. Most of it is what users asked for. Your tunnels need no change, and servers
+on 3.0.x keep working with it; a server needs this version only for the new settings you turn on, and the
+panel tells you when it does.
+
+- **Half tunnel** (*Direct download* in the beta). XHTTP links whose uploads go through the tunnel and
+  whose downloads come straight from the server abroad, so the entry server no longer pays for
+  downloads. A tab on the tunnel's page makes the links and checks the path. It only works where users can
+  reach the server abroad ([guide](https://github.com/Erfan-XRay/Kariz/blob/main/docs/direct-download.md)).
+- **More than one address for every transport with mux, in your order**, not only for smart. When one goes
+  silent the tunnel goes on over the next, and comes back when the better one holds again
+  ([more than one address](https://github.com/Erfan-XRay/Kariz/blob/main/docs/transports.md#more-than-one-address)).
+- **A backup server for a tunnel**: a second entry server to the same exit, connected all the time, for
+  when the first one goes away. Your users need both addresses: a link with one address does not
+  move by itself ([how it works](https://github.com/Erfan-XRay/Kariz/blob/main/docs/panel.md#a-backup-server)).
+- **You choose what smart uses, and in which order**, now with QUIC and WSS too. A new smart tunnel also
+  uses QUIC, on the UDP port after the tunnel's: open it in your firewall. Tunnels you already have keep
+  what they use ([smart](https://github.com/Erfan-XRay/Kariz/blob/main/docs/transports.md#smart-auto)).
+- **smart moves to the next address sooner**: a dead first address costs about 3 seconds.
+- **A new speed test**: one mode that shows the most the tunnel carries, more exact numbers, and a page
+  made for a phone first. `kariz speedtest` runs the same test.
+- **TCP socket options for each tunnel**, such as MSS, congestion control and the network interface, under
+  **More options**. Nothing is set unless you set it
+  ([configuration](https://github.com/Erfan-XRay/Kariz/blob/main/docs/configuration.md)).
+
+## 3.1.0-beta.1 - 2026-12-31
+
+The first beta of 3.1.0, mostly what users asked for: a tunnel can have several addresses whatever its
+transport, a backup entry server, a choice of what smart uses, downloads that skip the entry server,
+and a speed test that shows the most a tunnel carries. Your tunnels need no change, and servers on
+3.0.x keep working with it; a server needs this version only for the new settings you turn on, and the
+panel tells you when it does. The panel offers betas on the beta channel only.
+
+- **More than one address for every transport with mux, in your order**, not only for smart: `tcpmux`,
+  `ws`, `wss`, `kcp`, `quic`, and `paqet` with public IPv4 addresses. Press *Add a backup address* next to
+  the tunnel's address. When one goes silent the tunnel notices in about 4 seconds, goes on over the next,
+  and comes back when the better one holds again; Telegram tells you. Only the side that dials needs
+  this version ([more than one address](https://github.com/Erfan-XRay/Kariz/blob/main/docs/transports.md#more-than-one-address)).
+- **You choose what smart uses, and in which order.** QUIC and WSS join TCP, KCP and WebSocket; *More
+  options* has the list, with each one's port. A new smart tunnel starts with QUIC as well, on the UDP
+  port after the tunnel's, and WSS, on the TCP port two after the tunnel's, is one press away: open those ports in your
+  firewall. Tunnels you already have keep what they use. Every server of the tunnel needs this version
+  for it ([smart](https://github.com/Erfan-XRay/Kariz/blob/main/docs/transports.md#smart-auto)).
+- **smart moves to the next address sooner.** Addresses are tried side by side with the transports, so
+  a dead first address costs about 3 seconds, however many transports there are.
+- **TCP socket options for each tunnel** (`[tunnel.sockopt]`), for `tcp`, `tcpmux`, `ws`, `wss`
+  and the TCP ways of `smart`: the largest segment (MSS) for paths where a tunnel connects and
+  then stalls, how long a silent connection is waited for, the congestion control, the network
+  interface and a firewall mark. They are in the wizard and on the edit page under **More
+  options**, and each server is asked whether it can use them before anything is written. The
+  config file also takes any other option by its number. Nothing is set unless you set it.
+- **A backup server for a tunnel.** A second entry server to the same exit, with the same user ports,
+  connected all the time. Add it in the tunnel wizard or on the page of a tunnel you already have. If
+  the first entry server goes away, users can come in at the second one, and the message in Telegram
+  says that the backup is ready and at which address. Your users need both addresses, for example as
+  two servers in their subscription: a link with one address does not move by itself
+  ([how it works](https://github.com/Erfan-XRay/Kariz/blob/main/docs/panel.md#a-backup-server)). Only the panel's own server needs the update.
+- **The speed test has one mode: the most the tunnel carries.** Quick, Standard, Max and Custom are
+  gone; press Start and it opens 64 streams (32 at most before) for 15 seconds each way.
+- **Its numbers are more exact.** The upload counts what has arrived at the other server, not what the
+  buffers on the way took in; the time starts when every stream is open, which matters most without
+  mux; the upload waits until the download has left the path; and the speed is the best 5 seconds
+  in a row, not an average that slow start pulls down. The upload is counted this way once both
+  servers have this version; with an older one the test works as before.
+- **A new speed test page**, made for a phone first: a gauge with Start and Stop in it, where slow and
+  fast tunnels both have room, and the course of the download and the upload under it.
+- `kariz speedtest` runs the same test; `--seconds` is 15 and `--streams` 64 unless you say otherwise.
+- **Direct download.** A tunnel's page has a new tab that turns your XHTTP links into ones that upload
+  through the tunnel and download straight from the server abroad, so the entry server no longer pays
+  for downloads. It checks that the inbound is open to users and that the entry server reaches it, and
+  shows what to set in 3x-ui so that subscriptions do the same. It only works where users can reach
+  the server abroad ([guide](https://github.com/Erfan-XRay/Kariz/blob/main/docs/direct-download.md)).
+
 ## 3.0.2 - 2026-12-24
 
 A small release after 3.0.1 for the panel: how it opens, its Persian font, and the donation page. Nothing

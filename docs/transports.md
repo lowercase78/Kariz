@@ -163,33 +163,61 @@ through, or where a way that worked stops working. The listening side opens all 
 | `tcpmux` | TCP, the tunnel's port |
 | `kcp` | UDP, the same port number |
 | `ws` | TCP, the next port (the WebSocket path is made from the token) |
+| `quic` | UDP, the next port, always [sealed](#quic) |
+| `wss` | TCP, two ports after (the same path as `ws`) |
 
-The dialing side tries them in this order and uses the first that gets through. When a way does
-not answer within two seconds the next one is tried beside it, so a silent network costs seconds.
-It always multiplexes and pings every 2 seconds (`tunnel.mux.ping_interval_secs` changes it), so
-a link that goes quiet is dropped after about 4 seconds and made again over whichever way gets
-through.
-
-It needs the three ports open on the listening side; if the UDP or `ws` port cannot be bound,
-that transport is left out (and logged), and `tcpmux` must bind. `[tunnel.kcp]` applies to its
-KCP part; `[tunnel.ws]` and `[tunnel.tls]` are not used.
-
-### More than one address
-
-From 3.0 the dialing side can have up to four addresses of the other server, in the order you
-prefer them: its IPv6 and its IPv4, or its address on a [private network](networks.md) between the
-two. When IPv6 stops, the tunnel goes on over IPv4, and the other way round.
+The first three are what a tunnel uses unless you choose. From 3.1 the list is yours, with its order: in
+the panel under *More options*, *What smart uses, in order*. A new tunnel there starts with `tcpmux`, `kcp`,
+`ws` and `quic`, and `wss` is one press away; a tunnel made before keeps what it had. Every server of the
+tunnel has to run 3.1.0-beta.1 or newer for it. In a config file, the same on both sides:
 
 ```toml
 [tunnel]
 transport = "auto"
+auto_transports = ["quic", "tcpmux", "wss"]
+```
+
+The `wss` of a smart tunnel needs no certificate from you: the listening side makes one when it starts, and
+the two sides prove themselves to each other with the token inside the connection.
+
+The dialing side tries them in the order of the list and uses the first that gets through. When a way
+does not answer within a second the next one is tried beside it, and the first of the list still wins
+if it gets through within two seconds, so a silent network costs seconds. It always
+multiplexes and pings every 2 seconds (`tunnel.mux.ping_interval_secs` changes it), so a link that
+goes quiet is dropped after about 4 seconds and made again over whichever way gets through.
+
+It needs these ports open on the listening side; one that is closed only takes that way out. If a
+port other than `tcpmux`'s cannot be bound, that transport is left out (and logged); `tcpmux` must bind. `[tunnel.kcp]` applies to its
+KCP part; `[tunnel.ws]` and `[tunnel.tls]` are not used.
+
+## More than one address
+
+The dialing side can have up to four addresses of the other server, in the order you prefer them:
+its IPv6 and its IPv4, or its address on a [private network](networks.md) between the two. When
+IPv6 stops, the tunnel goes on over IPv4, and the other way round. In the panel this is *Add a
+backup address*, next to the tunnel's address.
+
+```toml
+[tunnel]
+transport = "kcp"
 remote = "[2001:db8::5]:3080"
 fallback_remotes = ["203.0.113.5:3080", "10.77.0.2:3080"]
 ```
 
-Every transport is tried on the first address, then on the second, and so on. The listening side
-must listen on every address: `0.0.0.0:3080`, or `[::]:3080` when one of them is IPv6 (that takes
-IPv4 too). Only the dialing side needs 3.0.
+| Transport | More than one address |
+|---|---|
+| `auto` (*smart*) | yes, from 3.0 |
+| `tcpmux`, `ws`, `wss`, `kcp`, `quic` | yes, from 3.1, with mux on |
+| `paqet` | from 3.1, with mux on: public IPv4 addresses only |
+| `tcp` (no mux) | no, one address |
+
+The version is that of the dialing side; the other one needs nothing new. An `auto` tunnel prefers
+every transport on the first address to any on the second, and so on. They are tried side by side, so with
+the first address dead it is on the next one about 3 seconds later, however many transports it has. The listening side must listen
+on every address: `0.0.0.0:3080`, or `[::]:3080` when one of them is IPv6 (that takes IPv4 too).
+
+A tunnel with more than one address pings every 2 seconds, like *smart*, so it notices in about 4
+seconds that it has to move (`tunnel.mux.ping_interval_secs` changes it).
 
 A GRE or VXLAN link runs over the servers' own IPv4 or IPv6 addresses and stops when those do, so
 a link over IPv4 is no way out of a broken IPv4: keep an address of the other kind in the list.

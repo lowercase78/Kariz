@@ -30,11 +30,11 @@ old one are dropped.
 |---|---|
 | 🔴 Server *name* went offline | a server stayed offline for the wait time (60 seconds); the tunnels that run on it are named in the same message |
 | 🟢 Server *name* is back | it came back, with how long it was offline |
-| 🔴 Tunnel *name* is down | a tunnel stayed down for its wait time (30 seconds); the transport and the two servers, the last error and what it likely means, and the other tunnels between the same two servers that are down too (then it is the path between them) |
+| 🔴 Tunnel *name* is down | a tunnel stayed down for its wait time (30 seconds); the transport and the two servers, the last error and what it likely means, and the other tunnels between the same two servers that are down too (then it is the path between them); with a [backup server](panel.md#a-backup-server), whether that is ready and its address |
 | 🟢 Tunnel *name* is up again | it is connected again, with how long it was down |
 | 🟠 Tunnel *name* is connected, but users cannot connect | three health probes in a row (45 seconds) found no way through: every stream taken, or the target the exit side connects to is down, which it names ([Status](status.md)) |
 | 🟢 Users get through tunnel *name* again | a probe got through again, with how long it was blocked |
-| 🔀 Tunnel *name* moved from tcp to kcp | a *smart* tunnel uses another transport or another address of the server, and has been there for 30 seconds; one that moves again and again is not told every time |
+| 🔀 Tunnel *name* moved from tcp to kcp | the tunnel uses another address of the server, or (*smart*) another transport, and has been there for 30 seconds; one that moves again and again is not told every time |
 | 🟡 Tunnel *name* is nearly full | 80 % of its streams are in use; told once, and again only after it dropped below 70 % |
 | 🟡 Server *name* reached the warning of its monthly quota | its [monthly quota](using-the-panel.md#usage) passed its warning share (80 % by default), with how much is used of how much; once a period |
 | 🔴 Server *name* used up its monthly quota | it reached the quota itself; once a period |

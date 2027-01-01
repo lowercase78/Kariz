@@ -12,7 +12,55 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use kariz::config::{mode_name, role_name, Config, Role};
 
-use crate::wire::{CheckReply, ForwardInfo, KcpSpec, PortOwner, Spec, SpeedReply, TextReply};
+use crate::wire::{
+    CheckReply, ForwardInfo, KcpSpec, PortOwner, ReachReply, Spec, SpeedReply, TextReply,
+};
+
+/// How long [`reach`] waits for a connection.
+const REACH_WAIT: Duration = Duration::from_secs(5);
+
+/// Opens a TCP connection to `host:port` and closes it. Nothing is sent and nothing is read.
+pub async fn reach(host: &str, port: u16) -> ReachReply {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let no = |why: &str| ReachReply {
+        error: Some(why.to_owned()),
+        ..ReachReply::default()
+    };
+    if port == 0 || !crate::join::valid_host(host) {
+        return no("bad_address");
+    }
+    let dial = async {
+        let mut addrs = match tokio::net::lookup_host((host, port)).await {
+            Ok(found) => found.peekable(),
+            Err(_) => return no("resolve"),
+        };
+        if addrs.peek().is_none() {
+            return no("resolve");
+        }
+        let mut last = no("resolve");
+        for addr in addrs {
+            let start = std::time::Instant::now();
+            match tokio::net::TcpStream::connect(addr).await {
+                Ok(_) => {
+                    return ReachReply {
+                        ok: true,
+                        ms: Some((start.elapsed().as_secs_f64() * 10_000.0).round() / 10.0),
+                        error: None,
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    last = no("refused");
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => last = no("timeout"),
+                Err(e) => last = no(&e.to_string()),
+            }
+        }
+        last
+    };
+    tokio::time::timeout(REACH_WAIT, dial)
+        .await
+        .unwrap_or_else(|_| no("timeout"))
+}
 
 const PLACEHOLDER_TOKEN: &str = "0000000000000000000000000000000000000000000000000000";
 
@@ -59,6 +107,10 @@ pub fn render(spec: &Spec, token: &str, cert_files: Option<(&Path, &Path)>) -> R
         let mut quic = Table::new();
         quic.insert("obfs".into(), Value::Boolean(true));
         tunnel.insert("quic".into(), Value::Table(quic));
+    }
+    if spec.transport == "auto" && !spec.auto_transports.is_empty() {
+        let list = spec.auto_transports.iter().map(|k| text(k)).collect();
+        tunnel.insert("auto_transports".into(), Value::Array(list));
     }
     // Paqet runs its own encrypted KCP wire; `[tunnel.kcp]` is its tuning only for paqet
     // (an older core refuses the table on every other transport).
@@ -175,6 +227,10 @@ pub fn render(spec: &Spec, token: &str, cert_files: Option<(&Path, &Path)>) -> R
             tls.insert("pin_sha256".into(), text(pin));
         }
         tunnel.insert("tls".into(), Value::Table(tls));
+    }
+    if let Some(sockopt) = spec.sockopt.as_ref().filter(|s| !s.is_empty()) {
+        let table = Value::try_from(sockopt).context("failed to render the socket options")?;
+        tunnel.insert("sockopt".into(), table);
     }
     root.insert("tunnel".into(), Value::Table(tunnel));
     let mut tuning = Table::new();
@@ -324,6 +380,7 @@ fn plain_text(spec: &Spec) -> Result<()> {
         .into_iter()
         .chain(optional.into_iter().flatten())
         .chain(&spec.fallback_remotes)
+        .chain(&spec.auto_transports)
         .chain(
             spec.forwards
                 .iter()
@@ -349,14 +406,28 @@ pub fn wanted_ports(spec: &Spec) -> Vec<(&'static str, u16)> {
         // excluded by `check` below, from the spec it is replacing.
         let udp = matches!(spec.transport.as_str(), "quic" | "kcp");
         if let Some(p) = spec.listen.as_deref().and_then(port) {
-            out.push((if udp { "udp" } else { "tcp" }, p));
-            // Auto listens for all of its transports: UDP on the port too, and a
-            // WebSocket on the next one.
             if spec.transport == "auto" {
-                out.push(("udp", p));
-                if let Some(next) = p.checked_add(1) {
-                    out.push(("tcp", next));
+                // Auto listens for all of its transports, some of them on the next ports.
+                let uses = |kind: &str| {
+                    let own = &spec.auto_transports;
+                    own.iter().any(|k| k == kind)
+                        || (own.is_empty() && !matches!(kind, "quic" | "wss"))
+                };
+                let next = p.checked_add(1);
+                let ports = [
+                    ("tcpmux", "tcp", Some(p)),
+                    ("kcp", "udp", Some(p)),
+                    ("ws", "tcp", next),
+                    ("quic", "udp", next),
+                    ("wss", "tcp", p.checked_add(2)),
+                ];
+                for (kind, proto, at) in ports {
+                    if let Some(at) = at.filter(|_| uses(kind)) {
+                        out.push((proto, at));
+                    }
                 }
+            } else {
+                out.push((if udp { "udp" } else { "tcp" }, p));
             }
         }
     }
@@ -386,6 +457,17 @@ pub fn check(dir: &Path, owners: &[PortOwner], spec: &Spec) -> CheckReply {
             }
         }
     };
+    // Options this server's kernel refuses (an interface it does not have) are found now, not
+    // when the tunnel cannot start.
+    if let Some(sockopt) = &spec.sockopt {
+        if let Err(e) = kariz::transport::sockopt::probe(sockopt) {
+            return CheckReply {
+                ok: false,
+                error: Some(e.to_string()),
+                ..Default::default()
+            };
+        }
+    }
     // What the tunnel of this name holds now is not a conflict: it is being replaced.
     let own: Vec<(&str, u16)> = get(dir, &spec.name)
         .map(|old| wanted_ports(&old))
@@ -480,6 +562,12 @@ fn kcp_spec_from_toml(value: Option<&toml::Value>) -> Option<KcpSpec> {
     (!kcp.is_empty()).then_some(kcp)
 }
 
+/// The transports chosen for an `auto` tunnel, in their order; empty: the core's own.
+pub fn chosen_transports(config: &Config) -> Vec<String> {
+    let chosen = config.tunnel.auto_transports.iter().flatten();
+    chosen.map(|k| k.name().to_owned()).collect()
+}
+
 /// The spec of an existing tunnel, without its token.
 pub fn get(dir: &Path, name: &str) -> Result<Spec> {
     let path = config_path(dir, name)?;
@@ -515,6 +603,7 @@ pub fn get(dir: &Path, name: &str) -> Result<Spec> {
         encryption: (c.tunnel.encryption != kariz::config::Encryption::Auto)
             .then(|| c.tunnel.encryption.name().to_owned()),
         quic_obfs: c.tunnel.quic.as_ref().is_some_and(|q| q.obfs),
+        auto_transports: chosen_transports(&c),
         max_conns_per_ip: c.tuning.max_conns_per_ip.filter(|v| *v > 0),
         udp_max_flows: c.tuning.udp_max_flows.and_then(|v| u32::try_from(v).ok()),
         // The panel writes the same one on every TCP rule.
@@ -539,6 +628,7 @@ pub fn get(dir: &Path, name: &str) -> Result<Spec> {
         })
         .filter(|m| !m.is_empty()),
         kcp,
+        sockopt: c.tunnel.sockopt.clone().filter(|s| !s.is_empty()),
         tls_sni: c.tunnel.tls.as_ref().and_then(|t| t.sni.clone()),
         tls_cert: c
             .tunnel
@@ -1179,7 +1269,7 @@ pub async fn speedtest_with(
     seconds: u32,
     streams: u32,
     udp: bool,
-    on_progress: impl FnMut(&str),
+    mut on_progress: impl FnMut(&str),
 ) -> SpeedReply {
     let failed = |error: String| SpeedReply {
         ok: false,
@@ -1192,7 +1282,24 @@ pub async fn speedtest_with(
         Err(e) => return failed(format!("{e:#}")),
     };
     let limit = Duration::from_secs(options.seconds * 3 + 40);
-    match tokio::time::timeout(limit, measure(&config, options, on_progress)).await {
+    let test = async {
+        match measure(&config, options, &mut on_progress).await {
+            // The tunnel's daemon is older than this agent (not restarted since the update) and
+            // takes fewer streams.
+            Err(e)
+                if options.streams > kariz::speedtest::OLD_MAX_STREAMS
+                    && format!("{e:#}").contains("streams must be") =>
+            {
+                let options = kariz::speedtest::Options {
+                    streams: kariz::speedtest::OLD_MAX_STREAMS,
+                    ..options
+                };
+                measure(&config, options, &mut on_progress).await
+            }
+            result => result,
+        }
+    };
+    match tokio::time::timeout(limit, test).await {
         Ok(Ok(report)) => SpeedReply {
             ok: true,
             error: None,
@@ -1231,6 +1338,26 @@ async fn measure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reach_tells_an_open_port_from_a_closed_one() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let open = reach("127.0.0.1", port).await;
+        assert!(
+            open.ok && open.ms.is_some() && open.error.is_none(),
+            "{open:?}"
+        );
+        drop(listener);
+        let closed = reach("127.0.0.1", port).await;
+        assert!(!closed.ok && closed.error.is_some(), "{closed:?}");
+        for (host, port) in [("", 443), ("a b", 443), ("$(id)", 443), ("127.0.0.1", 0)] {
+            assert_eq!(
+                reach(host, port).await.error.as_deref(),
+                Some("bad_address")
+            );
+        }
+    }
 
     fn spec(name: &str) -> Spec {
         Spec {
@@ -1692,6 +1819,63 @@ mod tests {
     }
 
     #[test]
+    fn socket_options_are_written_and_read_back() {
+        use kariz::config::{Config, CustomSockopt, SockoptConfig, SockoptValue};
+        let d = Dir::new();
+        let mut s = spec("tuned");
+        let options = SockoptConfig {
+            mss: Some(1360),
+            user_timeout_secs: Some(20),
+            congestion: Some("bbr".into()),
+            interface: Some("eth1".into()),
+            mark: Some(100),
+            custom: vec![
+                CustomSockopt {
+                    level: 6,
+                    opt: 13,
+                    value: SockoptValue::Text("cubic".into()),
+                },
+                CustomSockopt {
+                    level: 1,
+                    opt: 12,
+                    value: SockoptValue::Int(3),
+                },
+            ],
+        };
+        s.sockopt = Some(options.clone());
+        put(&d.0, &s).unwrap();
+        let got = get(&d.0, "tuned").unwrap();
+        assert_eq!(got.sockopt.as_ref(), Some(&options));
+        // The same over the wire, and as the core reads the file.
+        let json = serde_json::to_string(&got).unwrap();
+        assert_eq!(serde_json::from_str::<Spec>(&json).unwrap(), got);
+        let text = std::fs::read_to_string(d.0.join("tuned.toml")).unwrap();
+        let config = Config::parse(&text).unwrap();
+        assert_eq!(config.tuning().sockopt.as_deref(), Some(&options));
+        // None, or an empty one: no table, and an older agent is not sent the field.
+        s.sockopt = Some(SockoptConfig::default());
+        put(&d.0, &s).unwrap();
+        let text = std::fs::read_to_string(d.0.join("tuned.toml")).unwrap();
+        assert!(!text.contains("sockopt"), "{text}");
+        let json = serde_json::to_string(&get(&d.0, "tuned").unwrap()).unwrap();
+        assert!(!json.contains("sockopt"), "{json}");
+    }
+
+    /// An interface the server does not have is found by the check.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_check_tries_the_socket_options() {
+        let d = Dir::new();
+        let mut s = spec("tuned");
+        s.sockopt = Some(kariz::config::SockoptConfig {
+            interface: Some("kz-not-there".into()),
+            ..Default::default()
+        });
+        let r = check(&d.0, &[], &s);
+        assert!(!r.ok && r.error.unwrap().contains("kz-not-there"));
+    }
+
+    #[test]
     fn the_per_address_limit_is_written_and_read_back() {
         let d = Dir::new();
         let mut s = spec("limited");
@@ -1747,20 +1931,35 @@ mod tests {
     }
 
     #[test]
-    fn an_auto_tunnel_wants_its_three_ports() {
+    fn an_auto_tunnel_wants_the_ports_of_its_transports() {
+        let d = Dir::new();
         let mut s = spec("a");
         s.transport = "auto".into();
-        let own: Vec<_> = wanted_ports(&s)
-            .into_iter()
-            .filter(|(_, p)| *p < 8000)
-            .collect();
-        assert_eq!(own, vec![("tcp", 3080), ("udp", 3080), ("tcp", 3081)]);
+        let own = |s: &Spec| -> Vec<_> {
+            let ports = wanted_ports(s).into_iter();
+            ports.filter(|(_, p)| *p < 8000).collect()
+        };
+        assert_eq!(own(&s), vec![("tcp", 3080), ("udp", 3080), ("tcp", 3081)]);
+        // Nothing is written of the default: an older core would not read it.
+        put(&d.0, &s).unwrap();
+        let read = get(&d.0, "a").unwrap();
+        assert!(read.auto_transports.is_empty());
+        let json = serde_json::to_string(&read).unwrap();
+        assert!(!json.contains("auto_transports"), "{json}");
+        // Chosen ones, in their order.
+        s.auto_transports = vec!["wss".into(), "quic".into(), "tcpmux".into()];
+        assert_eq!(own(&s), vec![("tcp", 3080), ("udp", 3081), ("tcp", 3082)]);
+        put(&d.0, &s).unwrap();
+        assert_eq!(get(&d.0, "a").unwrap().auto_transports, s.auto_transports);
+        s.auto_transports = vec!["paqet".into()];
+        assert!(put(&d.0, &s).is_err());
+        s.auto_transports.clear();
         let (text, _) = build(&Dir::new().0, &s, true).unwrap();
         assert!(text.contains("transport = \"auto\""));
     }
 
     #[test]
-    fn the_other_addresses_of_an_auto_tunnel_are_kept_in_order() {
+    fn the_other_addresses_are_kept_in_order() {
         let d = Dir::new();
         let mut s = Spec {
             name: "smart".into(),
@@ -1780,10 +1979,15 @@ mod tests {
         put(&d.0, &s).unwrap();
         let got = get(&d.0, "smart").unwrap();
         assert_eq!(got.fallback_remotes, s.fallback_remotes);
-        // The core's own rules apply before anything is written.
+        // Any transport with mux has them.
         s.transport = "kcp".into();
+        put(&d.0, &s).unwrap();
+        let got = get(&d.0, "smart").unwrap();
+        assert_eq!(got.fallback_remotes, s.fallback_remotes);
+        // The core's own rules apply before anything is written.
+        s.transport = "tcp".into();
         assert!(put(&d.0, &s).is_err());
-        assert_eq!(get(&d.0, "smart").unwrap().transport, "auto");
+        assert_eq!(get(&d.0, "smart").unwrap().transport, "kcp");
     }
 
     #[test]

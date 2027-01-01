@@ -14,12 +14,13 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-pub use crate::auto::MAX_FALLBACKS;
+pub use crate::auto::{CHOICES as AUTO_CHOICES, MAX_FALLBACKS};
 use crate::proto::Duplicate;
 pub use crate::proxy_header::ProxyVersion;
 
@@ -78,7 +79,7 @@ pub enum TransportKind {
     /// with a Paqet-specific key from the token. Not wire-compatible with upstream
     /// `hanselime/paqet`.
     Paqet,
-    /// All of tcpmux, kcp and ws at once, and the dialing side moves to the one that gets
+    /// Several transports at once (tcpmux, kcp and ws, and quic and wss when chosen), and the dialing side moves to the one that gets
     /// through when a link stalls (see `auto.rs`). Always multiplexed.
     Auto,
 }
@@ -188,8 +189,13 @@ pub struct TunnelConfig {
     pub listen: Option<String>,
     /// Address of the other side (exit in reverse mode, entry in direct mode).
     pub remote: Option<String>,
-    /// Dialing side of an `auto` tunnel: other addresses of the other side (its IPv6 or IPv4
-    /// one, a private network's), tried in this order when `remote` does not get through.
+    /// Only for `auto`: the transports it uses, in the order the dialing side tries them (of
+    /// tcpmux, kcp, ws, quic and wss). Default: tcpmux, kcp, ws. The accepting side has to listen
+    /// for the ones the dialing side is to use.
+    pub auto_transports: Option<Vec<TransportKind>>,
+    /// Dialing side of a multiplexed tunnel: other addresses of the other side
+    /// (its IPv6 or IPv4 one, a private network's), tried in this order when `remote` does
+    /// not get through.
     #[serde(default)]
     pub fallback_remotes: Vec<String>,
     /// Shared secret. Both sides must use the same value.
@@ -209,6 +215,9 @@ pub struct TunnelConfig {
     pub quic: Option<QuicConfig>,
     /// Only for `kcp`.
     pub kcp: Option<KcpConfig>,
+    /// Only where the tunnel runs over TCP: `tcp`, `tcpmux`, `ws`, `wss` and `auto` (its
+    /// TCP ways).
+    pub sockopt: Option<SockoptConfig>,
     /// The exit side answers speed test streams (`kariz speedtest` on the entry side).
     /// They only produce, consume and echo data; they dial nothing.
     #[serde(default = "default_true")]
@@ -446,6 +455,118 @@ pub struct MuxConfig {
     pub notsent_lowat: Option<u32>,
 }
 
+/// `[tunnel.sockopt]`: kernel options for this side's tunnel connections over TCP (Linux).
+/// Unset ones keep the system's value. See `src/transport/sockopt.rs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SockoptConfig {
+    /// `TCP_MAXSEG`: the largest segment, in bytes, for paths that lose larger packets. Set on
+    /// one side, it holds for both directions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mss: Option<u32>,
+    /// `TCP_USER_TIMEOUT`: a connection whose data is not acknowledged for this long is
+    /// closed, instead of after the kernel's many retries (about 15 minutes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_timeout_secs: Option<u64>,
+    /// `TCP_CONGESTION`: the congestion control of what this side sends (`bbr`, `cubic`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub congestion: Option<String>,
+    /// `SO_BINDTODEVICE`: the only interface the tunnel's connections use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+    /// `SO_MARK`: the firewall mark of the tunnel's packets, for `ip rule` and nftables.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mark: Option<u32>,
+    /// Any other option, by its numbers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom: Vec<CustomSockopt>,
+}
+
+impl SockoptConfig {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether the values are ones the kernel could take (not whether this one does).
+    pub fn validate(&self) -> Result<()> {
+        if self.mss.is_some_and(|v| !SOCKOPT_MSS.contains(&v)) {
+            bail!(
+                "tunnel.sockopt.mss must be between {} and {} bytes",
+                SOCKOPT_MSS.start(),
+                SOCKOPT_MSS.end()
+            );
+        }
+        if self
+            .user_timeout_secs
+            .is_some_and(|v| !SOCKOPT_USER_TIMEOUT.contains(&v))
+        {
+            bail!(
+                "tunnel.sockopt.user_timeout_secs must be between {} and {} seconds",
+                SOCKOPT_USER_TIMEOUT.start(),
+                SOCKOPT_USER_TIMEOUT.end()
+            );
+        }
+        // The kernel takes at most 15 bytes for both names.
+        let plain = |name: &str, extra: &[u8]| {
+            (1..=15).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
+        };
+        if self.congestion.as_deref().is_some_and(|c| !plain(c, b"_-")) {
+            bail!("tunnel.sockopt.congestion is a kernel name like \"bbr\" or \"cubic\"");
+        }
+        if self
+            .interface
+            .as_deref()
+            .is_some_and(|i| !plain(i, b"_-.:@"))
+        {
+            bail!("tunnel.sockopt.interface is an interface name like \"eth0\"");
+        }
+        if self.mark == Some(0) {
+            bail!("tunnel.sockopt.mark must be at least 1 (leave it out for no mark)");
+        }
+        if self.custom.len() > SOCKOPT_MAX_CUSTOM {
+            bail!("tunnel.sockopt.custom may have at most {SOCKOPT_MAX_CUSTOM} options");
+        }
+        for c in &self.custom {
+            if let SockoptValue::Text(text) = &c.value {
+                if text.len() > 255 {
+                    bail!(
+                        "tunnel.sockopt.custom (level {}, opt {}): the value is too long",
+                        c.level,
+                        c.opt
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One `[[tunnel.sockopt.custom]]`: a raw `setsockopt` call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomSockopt {
+    /// The protocol level; 6 is TCP, 1 the socket itself.
+    #[serde(default = "tcp_level")]
+    pub level: i32,
+    pub opt: i32,
+    /// A whole number (a C `int`), or text (its bytes).
+    pub value: SockoptValue,
+}
+
+fn tcp_level() -> i32 {
+    6
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SockoptValue {
+    Int(i32),
+    Text(String),
+}
+
 /// `[tunnel.ws]`: WebSocket upgrade request.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -666,6 +787,9 @@ pub struct Tuning {
     /// DSCP codepoint for tunnel sockets and the exit's UDP sockets to targets;
     /// `None` leaves the OS default (0).
     pub dscp: Option<u8>,
+    /// `[tunnel.sockopt]`, when it sets anything: options for the tunnel's TCP sockets.
+    /// Shared, as every dialer and listener keeps its own copy of the tuning.
+    pub sockopt: Option<Arc<SockoptConfig>>,
 }
 
 /// UDP forwarding limits and buffers (phase 3).
@@ -720,6 +844,7 @@ impl Tuning {
             max_conns_per_ip: None,
             notsent_lowat: None,
             dscp: None,
+            sockopt: None,
         }
     }
 
@@ -784,7 +909,13 @@ pub struct MuxSettings {
 impl MuxSettings {
     /// `tuning`: the profile's tuning with `[tuning]` applied, for the values mux takes
     /// from it by default.
-    fn for_profile(profile: Profile, transport: TransportKind, tuning: &Tuning) -> Self {
+    /// `ways`: the dialing side has more than one address to go to.
+    fn for_profile(
+        profile: Profile,
+        transport: TransportKind,
+        ways: bool,
+        tuning: &Tuning,
+    ) -> Self {
         let (stream_window, connections) = match profile {
             Profile::Balanced => (256 * 1024, 4),
             Profile::Ultraspeed => (1024 * 1024, 8),
@@ -797,9 +928,9 @@ impl MuxSettings {
         } else {
             connections
         };
-        // A stalled transport is noticed after twice the ping: auto pings fast, to move on
-        // to another one in a few seconds.
-        let ping_interval = if transport == TransportKind::Auto {
+        // A stalled link is noticed after twice the ping: a tunnel that has another way pings
+        // fast, to move on to it in a few seconds.
+        let ping_interval = if transport == TransportKind::Auto || ways {
             Duration::from_secs(crate::auto::PING_SECS)
         } else {
             tuning.keepalive
@@ -881,6 +1012,11 @@ const MUX_MIN_LIFETIME_SECS: u64 = 60;
 const MUX_PING_INTERVAL_SECS: std::ops::RangeInclusive<u64> = 1..=600;
 const MUX_DATAGRAM_BUFFER: std::ops::RangeInclusive<usize> = 16 * 1024..=64 * 1024 * 1024;
 const MUX_DATAGRAM_QUEUE: std::ops::RangeInclusive<usize> = 8..=65536;
+/// Below 536 no IPv4 host has to send less; 8960 fills a jumbo frame.
+pub const SOCKOPT_MSS: std::ops::RangeInclusive<u32> = 536..=8960;
+/// Under 5 s an ordinary burst of loss would close a healthy connection.
+pub const SOCKOPT_USER_TIMEOUT: std::ops::RangeInclusive<u64> = 5..=3600;
+pub const SOCKOPT_MAX_CUSTOM: usize = 16;
 const MUX_NOTSENT_LOWAT: std::ops::RangeInclusive<u32> = 4 * 1024..=16 * 1024 * 1024;
 /// See [`Tuning::notsent_lowat`]. Over a throttled 20 Mbit/s link with four bulk
 /// transfers next to UDP pings (`udp_latency_under_load`), it cut the UDP round trip
@@ -945,12 +1081,19 @@ impl Config {
         if mux.enabled {
             tuning.notsent_lowat = mux.notsent_lowat;
         }
+        tuning.sockopt = self
+            .tunnel
+            .sockopt
+            .clone()
+            .filter(|s| !s.is_empty())
+            .map(Arc::new);
         tuning
     }
 
     pub fn mux(&self) -> MuxSettings {
         let tuning = Tuning::for_profile(self.profile).apply(&self.tuning);
-        MuxSettings::for_profile(self.profile, self.tunnel.transport, &tuning)
+        let ways = !self.tunnel.fallback_remotes.is_empty();
+        MuxSettings::for_profile(self.profile, self.tunnel.transport, ways, &tuning)
             .apply(&self.tunnel.mux)
     }
 
@@ -1067,6 +1210,7 @@ impl Config {
             );
         }
 
+        self.validate_auto_transports()?;
         self.validate_fallbacks()?;
 
         match self.role {
@@ -1150,7 +1294,47 @@ impl Config {
         self.validate_ws()?;
         self.validate_tls()?;
         self.validate_quic()?;
-        self.validate_kcp()
+        self.validate_kcp()?;
+        self.validate_sockopt()
+    }
+
+    /// The transports of an `auto` tunnel, in the order they are tried.
+    pub fn auto_transports(&self) -> &[TransportKind] {
+        self.tunnel
+            .auto_transports
+            .as_deref()
+            .unwrap_or(&crate::auto::KINDS)
+    }
+
+    fn validate_auto_transports(&self) -> Result<()> {
+        let Some(kinds) = &self.tunnel.auto_transports else {
+            return Ok(());
+        };
+        if self.tunnel.transport != TransportKind::Auto {
+            bail!("tunnel.auto_transports is only used with transport = \"auto\"");
+        }
+        if kinds.is_empty() {
+            bail!("tunnel.auto_transports needs at least one transport");
+        }
+        for (i, kind) in kinds.iter().enumerate() {
+            let name = kind.name();
+            if !crate::auto::CHOICES.contains(kind) {
+                bail!(
+                    "tunnel.auto_transports: \"{name}\" is not one of tcpmux, kcp, ws, quic, wss"
+                );
+            }
+            if kinds[..i].contains(kind) {
+                bail!("tunnel.auto_transports: \"{name}\" is there twice");
+            }
+            // (`wss` makes its certificate with a crate that comes with it.)
+            if matches!(kind, TransportKind::Quic | TransportKind::Wss) && !cfg!(feature = "quic") {
+                bail!(
+                    "tunnel.auto_transports: \"{name}\" is not in this build (built without the \
+                     `quic` cargo feature)"
+                );
+            }
+        }
+        Ok(())
     }
 
     fn validate_fallbacks(&self) -> Result<()> {
@@ -1158,11 +1342,14 @@ impl Config {
         if others.is_empty() {
             return Ok(());
         }
-        if self.tunnel.transport != TransportKind::Auto {
-            bail!("tunnel.fallback_remotes is only used with transport = \"auto\"");
-        }
         if self.is_acceptor() {
             bail!("tunnel.fallback_remotes is only used by the dialing side");
+        }
+        if !self.mux().enabled {
+            bail!(
+                "tunnel.fallback_remotes needs mux: use transport = \"tcpmux\" instead of \
+                 \"tcp\", and leave tunnel.mux.enabled on"
+            );
         }
         if others.len() > crate::auto::MAX_FALLBACKS {
             bail!(
@@ -1172,13 +1359,21 @@ impl Config {
         }
         let all: Vec<&str> = self.remotes().collect();
         for (i, addr) in all.iter().enumerate() {
-            // The transport on the next port needs one after this.
+            // The transports of `auto` that are on a port after this one need it.
+            let offsets = self.auto_transports().iter().copied();
+            let last = match self.tunnel.transport {
+                TransportKind::Auto => {
+                    let beyond = offsets.map(crate::auto::port_offset).max();
+                    u16::MAX - beyond.unwrap_or(0)
+                }
+                _ => u16::MAX,
+            };
             let port = addr.rsplit_once(':').and_then(|(host, port)| {
                 (!host.is_empty())
                     .then(|| port.parse::<u16>().ok())
                     .flatten()
             });
-            if !port.is_some_and(|p| (1..u16::MAX).contains(&p)) {
+            if !port.is_some_and(|p| (1..=last).contains(&p)) {
                 bail!("tunnel.fallback_remotes: {addr:?} is not an address with a port");
             }
             if all[..i].contains(addr) {
@@ -1206,15 +1401,35 @@ impl Config {
                 );
             }
         }
-        if let Some(addr) = self.tunnel.remote.as_deref().and_then(parse_socket_addr) {
+        for addr in self.remotes().filter_map(parse_socket_addr) {
             if addr.is_ipv6() {
                 bail!(
                     "transport = \"paqet\" supports IPv4 only in this phase; tunnel.remote \
-                     cannot be {addr}"
+                     (or one of tunnel.fallback_remotes) cannot be {addr}"
                 );
             }
         }
         Ok(())
+    }
+
+    fn validate_sockopt(&self) -> Result<()> {
+        let Some(s) = &self.tunnel.sockopt else {
+            return Ok(());
+        };
+        if !matches!(
+            self.tunnel.transport,
+            TransportKind::Tcp
+                | TransportKind::Tcpmux
+                | TransportKind::Ws
+                | TransportKind::Wss
+                | TransportKind::Auto
+        ) {
+            bail!(
+                "[tunnel.sockopt] is for tunnels over TCP: transport = \"tcp\", \"tcpmux\", \
+                 \"ws\", \"wss\" or \"auto\""
+            );
+        }
+        s.validate()
     }
 
     fn validate_kcp(&self) -> Result<()> {
@@ -1684,7 +1899,7 @@ mod tests {
 
     /// Parses without validation, for checking effective values on their own.
     #[test]
-    fn fallback_remotes_are_for_the_dialing_side_of_auto() {
+    fn fallback_remotes_are_for_a_dialing_side_with_mux() {
         let with = |transport: &str, role: &str, others: &str| {
             let addr = if role == "exit" {
                 "remote = \"203.0.113.5:3080\""
@@ -1707,7 +1922,27 @@ mod tests {
             ["203.0.113.5:3080", "[2001:db8::5]:3080", "10.77.0.2:3080"]
         );
         let err = |t: &str, r: &str, o: &str| with(t, r, o).unwrap_err().to_string();
-        assert!(err("tcpmux", "exit", r#""10.0.0.1:1""#).contains("\"auto\""));
+        for t in [
+            "tcpmux",
+            "ws",
+            "wss",
+            "kcp",
+            #[cfg(feature = "quic")]
+            "quic",
+        ] {
+            let c = with(t, "exit", r#""10.0.0.1:65535""#).unwrap();
+            assert_eq!(c.remotes().count(), 2, "{t}");
+            // It pings fast, to notice in seconds that it has to move.
+            let fast = Duration::from_secs(crate::auto::PING_SECS);
+            assert_eq!(c.mux().ping_interval, fast, "{t}");
+        }
+        assert!(err("tcp", "exit", r#""10.0.0.1:1""#).contains("needs mux"));
+        // (Paqet is for Linux only.)
+        #[cfg(target_os = "linux")]
+        {
+            assert!(with("paqet", "exit", r#""10.0.0.1:3080""#).is_ok());
+            assert!(err("paqet", "exit", r#""[2001:db8::5]:1""#).contains("IPv4 only"));
+        }
         assert!(err("auto", "entry", r#""10.0.0.1:1""#).contains("dialing side"));
         assert!(err("auto", "exit", r#""203.0.113.5:3080""#).contains("twice"));
         for bad in [
@@ -1865,6 +2100,37 @@ mtu = 1200"
 path = \"/x\""
         ))
         .is_err());
+    }
+
+    #[test]
+    fn auto_transports_are_chosen_and_ordered() {
+        let with = |transport: &str, list: &str| {
+            let text = with_transport("entry", transport, "");
+            Config::parse(&text.replacen(
+                "[tunnel]\n",
+                &format!("[tunnel]\nauto_transports = [{list}]\n"),
+                1,
+            ))
+        };
+        let c = Config::parse(&with_transport("entry", "auto", "")).unwrap();
+        assert_eq!(c.auto_transports(), crate::auto::KINDS);
+        let c = with("auto", r#""ws", "tcpmux""#).unwrap();
+        assert_eq!(
+            c.auto_transports(),
+            [TransportKind::Ws, TransportKind::Tcpmux]
+        );
+        assert_eq!(
+            with("auto", r#""tcpmux", "quic""#).is_ok(),
+            cfg!(feature = "quic")
+        );
+        assert_eq!(with("auto", r#""wss""#).is_ok(), cfg!(feature = "quic"));
+        let err = |t: &str, list: &str| with(t, list).unwrap_err().to_string();
+        assert!(err("kcp", r#""kcp""#).contains("only used with"));
+        assert!(err("auto", "").contains("at least one"));
+        assert!(err("auto", r#""kcp", "kcp""#).contains("twice"));
+        for no in ["tcp", "paqet", "auto"] {
+            assert!(err("auto", &format!("\"{no}\"")).contains("not one of"));
+        }
     }
 
     #[test]
@@ -2082,6 +2348,70 @@ path = \"/x\""
         assert!(err.contains("proxy_protocol is for TCP rules"), "{err}");
         let err = parse_err(&rule("tcp", "proxy_protocol = \"v3\""));
         assert!(err.contains("v3"), "{err}");
+    }
+
+    #[test]
+    fn sockopt_is_read_and_checked() {
+        let with = |transport: &str, table: &str| {
+            Config::parse(&with_transport(
+                "entry",
+                transport,
+                &format!("[tunnel.sockopt]\n{table}"),
+            ))
+        };
+        let c = with(
+            "tcpmux",
+            "mss = 1360\nuser_timeout_secs = 20\ncongestion = \"bbr\"\ninterface = \"eth0.5\"\n\
+             mark = 100\ncustom = [{ opt = 13, value = \"bbr\" }, { level = 1, opt = 12, value = 3 }]",
+        )
+        .unwrap();
+        let s = c.tuning().sockopt.unwrap();
+        assert_eq!(
+            (s.mss, s.user_timeout_secs, s.mark),
+            (Some(1360), Some(20), Some(100))
+        );
+        assert_eq!(
+            s.custom,
+            [
+                CustomSockopt {
+                    level: 6,
+                    opt: 13,
+                    value: SockoptValue::Text("bbr".into())
+                },
+                CustomSockopt {
+                    level: 1,
+                    opt: 12,
+                    value: SockoptValue::Int(3)
+                },
+            ]
+        );
+        // An empty table is no table, and no table leaves the sockets as they were.
+        assert_eq!(with("tcpmux", "").unwrap().tuning().sockopt, None);
+        assert_eq!(
+            Config::parse(&entry_reverse()).unwrap().tuning().sockopt,
+            None
+        );
+        assert!(with("ws", "mss = 1200").is_ok());
+        for (transport, table, word) in [
+            ("kcp", "mss = 1360", "over TCP"),
+            ("quic", "mss = 1360", "over TCP"),
+            ("tcpmux", "mss = 100", "mss"),
+            ("tcpmux", "mss = 9000", "mss"),
+            ("tcpmux", "user_timeout_secs = 1", "user_timeout_secs"),
+            ("tcpmux", "congestion = \"b b\"", "congestion"),
+            (
+                "tcpmux",
+                "interface = \"a-name-too-long-for-it\"",
+                "interface",
+            ),
+            ("tcpmux", "interface = \"../x\"", "interface"),
+            ("tcpmux", "mark = 0", "mark"),
+            ("tcpmux", "custom = [{ value = 1 }]", "opt"),
+            ("tcpmux", "windowclamp = 1", "windowclamp"),
+        ] {
+            let e = format!("{:#}", with(transport, table).unwrap_err());
+            assert!(e.contains(word), "{transport} {table}: {e}");
+        }
     }
 
     #[test]

@@ -106,6 +106,18 @@ export interface ProbeStatus {
 export interface TunnelMeta {
   label?: string;
   position?: number;
+  /** It is the backup of this tunnel (put here by the page from `tunnel_backups`). */
+  backup_of?: string;
+}
+
+/** What gives a tunnel (`main`) a backup server: a new tunnel `name` from another entry server to the same exit. */
+export interface AddBackup {
+  main: string;
+  name: string;
+  entry: string;
+  /** The accepting server's address, as the other side reaches it (no port). */
+  dial: string;
+  port: number;
 }
 
 export interface TunnelStatus {
@@ -144,6 +156,8 @@ export interface TunnelInfo {
   remote: string | null;
   /** The other addresses an `auto` tunnel's dialing side may use, in order. */
   fallback_remotes?: string[];
+  /** The transports chosen for an `auto` tunnel; left out: tcpmux, kcp and ws. */
+  auto_transports?: string[];
   forwards: { listen: string; target: string; protocol: string }[];
   active: boolean | null;
   status: TunnelStatus | null;
@@ -454,16 +468,32 @@ export interface PairRequest {
   encryption?: string;
   /** quic: seal every UDP packet with a key from the token (`[tunnel.quic] obfs`). */
   quic_obfs?: boolean;
+  /** auto: the transports it uses, in the order they are tried; left out: tcpmux, kcp and ws. */
+  auto_transports?: string[];
   /** The entry side's limit of open connections per client address; left out or 0: none. */
   max_conns_per_ip?: number;
   /** The entry side's UDP flows (clients) per port; left out: the default (4096). */
   udp_max_flows?: number;
+  /** Each side's `[tunnel.sockopt]`, for transports over TCP; left out: the system's values. */
+  entry_sockopt?: SockoptSpec;
+  exit_sockopt?: SockoptSpec;
   /** `v1` or `v2`: the target gets a PROXY header with each user's address on every TCP port; left out: none. */
   proxy_protocol?: string;
   forwards: ForwardSpec[];
   rotate?: boolean;
   /** Direct mode: run over this private GRE network (its id). */
   network?: string;
+}
+
+/** One side's `[tunnel.sockopt]`: kernel options for the tunnel's TCP connections. */
+export interface SockoptSpec {
+  mss?: number;
+  user_timeout_secs?: number;
+  congestion?: string;
+  interface?: string;
+  mark?: number;
+  /** Options by number; only the config file sets them. */
+  custom?: { level: number; opt: number; value: number | string }[];
 }
 
 /** One side of a tunnel as an agent keeps it (never with its token). */
@@ -489,8 +519,10 @@ export interface Spec {
   tls_key?: string;
   encryption?: string;
   quic_obfs?: boolean;
+  auto_transports?: string[];
   max_conns_per_ip?: number;
   udp_max_flows?: number;
+  sockopt?: SockoptSpec;
   proxy_protocol?: string;
   forwards: ForwardSpec[];
 }
@@ -508,6 +540,13 @@ export interface CheckReply {
   error?: string;
   warnings: string[];
   conflicts: PortOwner[];
+}
+
+/** Whether the entry side opened a TCP connection to an address; `error`: `timeout`, `refused`, `resolve` or the system's words. */
+export interface ReachReply {
+  ok: boolean;
+  ms: number | null;
+  error: string | null;
 }
 
 export interface Step {
@@ -674,7 +713,8 @@ export const api = {
   loginWithLink: (token: string) => call<{ csrf: string }>("POST", "link", { token }),
   logout: () => call<object>("POST", "logout"),
   /** `tunnel_meta`: the names tunnels are shown by and their places, by tunnel name (missing from an older panel). */
-  servers: () => call<{ servers: ServerInfo[]; agents: boolean; tunnel_meta?: Record<string, TunnelMeta> }>("GET", "servers"),
+  /** `tunnel_backups`: each backup tunnel's main one, by the backup's name. */
+  servers: () => call<{ servers: ServerInfo[]; agents: boolean; tunnel_meta?: Record<string, TunnelMeta>; tunnel_backups?: Record<string, string> }>("GET", "servers"),
   /** With `port`, the server gets an agents port of its own (and is listed now, waiting for its agent). */
   joinCode: (name: string | undefined, host: string, transport: LinkTransport, port?: number) =>
     call<{ code: string; valid_for: number; id?: string; name?: string; port?: number }>("POST", "servers/join-code", { name, host, transport, port }),
@@ -708,11 +748,18 @@ export const api = {
     call<object>("POST", "password", { current, new: next }),
   tunnelCert: (server: string, host: string, email?: string) =>
     call<{ ok: boolean; error: string | null; cert: string | null; key: string | null }>("POST", "tunnels/cert", { server, host, email }),
+  /** Asks a tunnel's entry side to open a TCP connection to `host:port` (3.1; `old_agent` from an older one). */
+  reach: (name: string, host: string, port: number) => call<ReachReply>("POST", "tunnels/reach", { name, host, port }),
   tunnelCheck: (body: PairRequest) => call<{ entry: CheckReply; exit: CheckReply }>("POST", "tunnels/check", body),
   createTunnel: (body: PairRequest) => call<{ op: string }>("POST", "tunnels", body),
   editTunnel: (body: PairRequest) => call<{ op: string }>("POST", "tunnels/edit", body),
   controlTunnel: (name: string, action: "start" | "stop" | "restart") => call<{ op: string }>("POST", "tunnels/control", { name, action }),
   deleteTunnel: (name: string) => call<{ op: string }>("POST", "tunnels/delete", { name }),
+  addBackup: (body: AddBackup) => call<{ op: string }>("POST", "tunnels/backup/add", body),
+  /** `swap`: the backup of tunnel `name` becomes the main one; `unlink`: two tunnels of their own from now on. */
+  changeBackup: (name: string, action: "swap" | "unlink") => call<object>("POST", "tunnels/backup", { name, action }),
+  /** The backup of tunnel `name` gets its user ports again. */
+  syncBackup: (name: string) => call<{ op: string }>("POST", "tunnels/backup", { name, action: "sync" }),
   tunnelSpec: (server: string, name: string) =>
     call<Spec>("GET", `tunnel?server=${encodeURIComponent(server)}&name=${encodeURIComponent(name)}`),
   op: (id: string) => call<Op>("GET", `op?id=${encodeURIComponent(id)}`),
