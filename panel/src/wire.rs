@@ -83,6 +83,10 @@ pub enum Request {
     /// The path MTU to `remote` (another server's public address), measured with pings
     /// that may not be fragmented. Since 2.7.0.
     NetPmtu { remote: String },
+    /// Whether a TCP connection from this server to `host:port` opens (it is closed at once):
+    /// for a direct download, if the exit side's port can be reached from the entry side.
+    /// Since 3.1.0.
+    TcpReach { host: String, port: u16 },
     /// Listen for one benchmark test session ([`kariz::bench`]) over `transport` with the
     /// tunnel `profile`, on `port` of every IPv4 address, or of the address `bind` (this
     /// server's IPv6 address: a listener of its own beside the IPv4 one on the same port)
@@ -239,6 +243,17 @@ pub struct PmtuReply {
     pub mtu: Option<u32>,
 }
 
+/// The answer to [`Request::TcpReach`]: how long the connection took, or why there was none
+/// (`timeout`, `refused`, `resolve`, or the system's words).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReachReply {
+    pub ok: bool,
+    #[serde(default)]
+    pub ms: Option<f64>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PingReply {
     pub ok: bool,
@@ -338,9 +353,9 @@ pub struct Spec {
     pub listen: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
-    /// The dialing side of an `auto` tunnel: other addresses of the same server, in the order
-    /// they are tried when `remote` does not work. Only an agent of 3.0.0-beta.1 or newer
-    /// reads them.
+    /// The dialing side: other addresses of the same server, in the order
+    /// they are tried when `remote` does not work. An agent reads them from 3.0.0-beta.1 for
+    /// `auto`, and from 3.1.0-beta.1 for the other transports with mux.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback_remotes: Vec<String>,
     /// Sent when a tunnel is made or its token changes; `None` keeps the one in the file.
@@ -378,6 +393,10 @@ pub struct Spec {
     /// reads it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quic_obfs: bool,
+    /// An `auto` tunnel's transports, in the order they are tried. Left out: the core's own
+    /// (tcpmux, kcp, ws). Only an agent of 3.1.0-beta.1 or newer reads it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_transports: Vec<String>,
     /// Entry side: `[tuning] max_conns_per_ip`. Left out: no limit. Only an agent of 2.4
     /// or newer reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -392,6 +411,10 @@ pub struct Spec {
     /// unknown field there without a word.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_protocol: Option<String>,
+    /// This side's `[tunnel.sockopt]`: options for the tunnel's TCP connections. Left out:
+    /// the system's. Only an agent of 3.1.0-beta.1 or newer reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sockopt: Option<kariz::config::SockoptConfig>,
     #[serde(default)]
     pub forwards: Vec<ForwardInfo>,
 }
@@ -609,9 +632,12 @@ pub struct TunnelInfo {
     pub encryption: String,
     pub listen: Option<String>,
     pub remote: Option<String>,
-    /// The other addresses an `auto` tunnel's dialing side may use, in order.
+    /// The other addresses the dialing side may use, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback_remotes: Vec<String>,
+    /// The transports chosen for an `auto` tunnel; empty: the core's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_transports: Vec<String>,
     pub forwards: Vec<ForwardInfo>,
     /// systemd says the service runs. `None` where systemd is not there to ask.
     pub active: Option<bool>,

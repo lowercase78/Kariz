@@ -238,7 +238,7 @@ servers. Good to know:
    `kcp`, `paqet`), the direction, *reverse* (the exit dials the entry, so the exit opens no port)
    or *direct* (the entry dials the exit), and the profile (`balanced`, `ultraspeed`, `gaming`).
    Under them is the address and the port the accepting side is reached at, filled in; **Change**
-   opens them. A *smart* tunnel takes up to four addresses: IPv4, IPv6, or the server's address on a
+   opens them. **Add a backup address** makes it a list of up to four: IPv4, IPv6, or the server's address on a
    private network, in the order you put them ([more than one address](transports.md#more-than-one-address)).
    There you can also tick **Use a private network (GRE or VXLAN)**, and the tunnel runs over private
    addresses the panel hands out ([networks.md](networks.md)). Under **More options**: the encryption,
@@ -263,6 +263,35 @@ a **speed test**, or **delete** it (both sides).
 
 The panel never keeps a tunnel's token: it makes one, sends it to the two servers over the link
 and forgets it. So *a new token* cannot be undone if it fails half way; run it again.
+
+### A backup server
+
+A tunnel can have a **backup server**: a second entry server to the same exit. If the first one goes
+away (switched off, blocked, its data center down), users can come in at the second. It needs a third
+connected server, best in another data center.
+
+- **In the wizard:** *Add a backup server*, under the two servers. It is made right after the tunnel.
+  If it cannot be made, the tunnel stays and the wizard says why.
+- **On a tunnel you have:** open it, then *Backup server*, *Add a backup server*. The address, the port
+  and the name are filled in; you can change them.
+
+The backup is a tunnel of its own, with the same user ports, targets and connection settings, and its
+own token (but not the first server's network interface and firewall mark, which are that server's
+own). It is **connected all the time**, so there is nothing to start when it is needed. It is under
+its main tunnel in the list, and:
+
+- changing the main tunnel's user ports changes them on the backup too. If the backup's server is offline
+  then, the page says that the ports differ and has a button to make them the same;
+- *Make the backup the main one* swaps the two; *Separate* makes them two ordinary tunnels;
+- deleting the main tunnel deletes its backup with it;
+- when the tunnel goes down, the [Telegram](telegram.md) message says whether the backup is ready, and
+  its address.
+
+**What it does not do:** it does not move your users. Their app has to know both addresses, for example
+as two servers in their subscription, or a domain name that you point at the other server. Connections
+that are open when a server goes away are lost, and the app connects again. Open the same ports in the
+backup server's firewall as on the first one, and the port of the tunnel itself, which the panel shows.
+If the *exit* server goes away, both tunnels are down.
 
 ### Benchmark: which transport gets through best
 
@@ -332,8 +361,8 @@ hours. Both servers need this release (`POST /api/bench`, `GET /api/bench?id=`,
   level or text, with *Follow*. The *Events* tab lists a server going offline or back, a tunnel
   losing its connection or getting it back.
 - **Speed test:** on a tunnel's page. The entry server measures download, upload and UDP
-  through the tunnel ([Speed test](speedtest.md)); it uses the tunnel for the
-  seconds you choose.
+  through the tunnel ([Speed test](speedtest.md)); it fills the tunnel for about
+  40 seconds.
 - **Settings:** the password, one-time login links, the sessions (each device, its address,
   when it was last used, and *Revoke*), the backup, and the appearance.
 
@@ -471,7 +500,7 @@ for another of the same release. The public key is built into `kariz-panel` and 
 file whose signature does not verify is never run, and is deleted. The checksum alone would only
 prove the download was not damaged: it comes from the same place as the file.
 
-To check a download by hand: `kariz-panel release-verify kariz-v3.0.2-x86_64-linux.tar.gz`
+To check a download by hand: `kariz-panel release-verify kariz-v3.1.0-x86_64-linux.tar.gz`
 (with its `.sha256` and `.sig` beside it). To pin a key of your own (a fork), set
 `release_key = "HEX"` in `panel.toml` (and in `agent.toml` for agents), and `release_api =
 "https://api.github.com/repos/OWNER/REPO"` to look somewhere else.
