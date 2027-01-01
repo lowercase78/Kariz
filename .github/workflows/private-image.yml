@@ -14,8 +14,8 @@ name: private-image
 # - 2.2 allows unmodified builds from a tagged version for servers you own or
 #   administer. Only upstream tags (v*) are built here, never untagged main commits.
 # - 3.3 forbids distributing Kariz: the image goes only to the private GHCR package
-#   (the guard below refuses to run if the package is public), and no artifact
-#   carrying Kariz code is uploaded.
+#   (the guard requires positive confirmation before every push). Only digests
+#   are uploaded as workflow artifacts.
 # - The source is cloned directly from Erfan-XRay/Kariz at the tag; only the container
 #   packaging files come from the fork's "image" branch.
 on:
@@ -30,7 +30,7 @@ on:
         required: false
         default: ""
       force:
-        description: "Rebuild even if the image tag already exists"
+        description: "Rebuild an existing tag (use once to add ARMv7 to a two-platform image)"
         required: false
         type: boolean
         default: false
@@ -48,14 +48,24 @@ env:
 
 jobs:
   sync:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
+      - name: Require the fork sync key
+        env:
+          SYNC_KEY: ${{ secrets.UPSTREAM_SYNC_SSH_KEY }}
+        run: |
+          if [ -z "$SYNC_KEY" ]; then
+            echo "::error::Set UPSTREAM_SYNC_SSH_KEY to the fork's write deploy key."
+            exit 1
+          fi
+      # A repository-scoped deploy key can sync upstream workflow changes, which
+      # GITHUB_TOKEN cannot push. Never use this key in the build jobs.
       - uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
+          ssh-key: ${{ secrets.UPSTREAM_SYNC_SSH_KEY }}
       - name: Sync main and image with upstream
         shell: bash
         run: |
@@ -71,7 +81,7 @@ jobs:
           if git merge-base --is-ancestor upstream/main HEAD; then
             echo "main: already contains upstream $(git rev-parse --short upstream/main)"
           else
-            git merge --no-edit upstream/main
+            git merge --no-edit -m "Sync upstream main [skip actions]" upstream/main
             git push origin HEAD:refs/heads/main
             echo "main: merged upstream $(git rev-parse --short upstream/main)"
           fi
@@ -80,7 +90,7 @@ jobs:
           git checkout -B image origin/image
           if git merge-base --is-ancestor upstream/main HEAD; then
             echo "image: already contains upstream main"
-          elif git merge --no-edit upstream/main; then
+          elif git merge --no-edit -m "Sync upstream main into image [skip actions]" upstream/main; then
             git push origin HEAD:refs/heads/image
             echo "image: merged upstream main"
           else
@@ -89,22 +99,30 @@ jobs:
           fi
 
   plan:
-    runs-on: ubuntu-latest
+    needs: sync
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     outputs:
       build: ${{ steps.decide.outputs.build }}
       tag: ${{ steps.decide.outputs.tag }}
       version: ${{ steps.decide.outputs.version }}
       latest: ${{ steps.decide.outputs.latest }}
     steps:
-      - name: Refuse to publish to a public GHCR package
+      # Check at planning time and again before each digest or manifest push.
+      - &require-private
+        name: Require an existing private GHCR package
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GHCR_TOKEN }}
         run: |
           set -euo pipefail
-          owner=$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          code=$(curl -s -o /dev/null -w '%{http_code}' "https://ghcr.io/token?scope=repository:${owner}/kariz:pull&service=ghcr.io")
-          echo "anonymous GHCR token for ${owner}/kariz: HTTP $code (401/403 = private or new, 200 = public)"
-          if [ "$code" = "200" ]; then
-            echo "::error::ghcr.io/${owner}/kariz is public; refusing to build or push (Kariz license 3.3)"
+          test -n "$GH_TOKEN"
+          if ! gh api --hostname github.com /user/packages/container/kariz 2>/dev/null |
+            jq -se --arg owner "$GITHUB_REPOSITORY_OWNER" '
+              length == 1 and (.[0] |
+                .owner.login == $owner and .name == "kariz" and
+                .package_type == "container" and .visibility == "private")' >/dev/null; then
+            echo "::error::Cannot confirm $IMAGE is an existing private container package; refusing to publish."
             exit 1
           fi
       - uses: docker/login-action@v3
@@ -140,7 +158,11 @@ jobs:
           fi
 
           image_exists() {
-            docker manifest inspect "$IMAGE:$1" >/dev/null 2>&1
+            # Older tags with only two architectures need rebuilding once.
+            docker manifest inspect "$IMAGE:$1" | jq -e '
+              [.manifests[].platform | .os + "/" + .architecture +
+                (if .architecture == "arm" then "/" + .variant else "" end)]
+              | sort == ["linux/amd64", "linux/arm/v7", "linux/arm64"]' >/dev/null
           }
 
           build=false
@@ -149,6 +171,10 @@ jobs:
           latest=false
           if [ -n "${REQUESTED_TAG:-}" ]; then
             tag="$REQUESTED_TAG"
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
+              echo "::error::Expected an upstream semantic version tag"
+              exit 1
+            }
             if ! printf '%s\n' "$tags" | grep -qxF "$tag"; then
               echo "::error::tag '$tag' is not an upstream version tag"
               exit 1
@@ -187,16 +213,25 @@ jobs:
   build:
     needs: plan
     if: needs.plan.outputs.build == 'true'
+    timeout-minutes: 90
     strategy:
       fail-fast: true
       matrix:
         include:
           - platform: linux/amd64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
             arch: amd64
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
             arch: arm64
+          - platform: linux/arm/v7
+            runner: ubuntu-24.04
+            arch: armv7
+            target: armv7-unknown-linux-musleabihf
+            # Override both toolchain stages. The web app is already in kariz-panel.
+            contexts: |
+              build=./verified
+              web=./verified
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Check out the fork's container packaging files
@@ -218,28 +253,79 @@ jobs:
           mkdir -p src/docker
           cp -R container/docker/. src/docker/
           echo "building $TAG ($(git -C src rev-parse --short HEAD)) with packaging from $(git -C container rev-parse --short HEAD)"
+      # Follow release.yml on amd64; a tag can appear before its release assets.
+      - if: matrix.arch == 'armv7'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - if: matrix.arch == 'armv7'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - if: matrix.arch == 'armv7'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+      - name: Cross-build and check the ARMv7 binaries
+        if: matrix.arch == 'armv7'
+        working-directory: src
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          (cd panel/web && npm ci && npm run build)
+          test -s panel/web/dist/index.html
+          cross build --release --locked --target "$TARGET" -p kariz -p kariz-panel
+          mkdir -p ../verified/out
+          for bin in kariz kariz-panel; do
+            file="target/$TARGET/release/$bin"
+            readelf -h "$file" | grep -E 'Machine: +ARM$'
+            install -m 0755 "$file" ../verified/out/
+          done
+
+          # Smoke-test the actual runtime under QEMU before BuildKit pushes a digest.
+          cat >> Dockerfile <<'EOF'
+
+          RUN test "$(apk --print-arch)" = armv7 && \
+              kariz-entrypoint kariz --version && \
+              kariz-entrypoint kariz-panel --version
+          EOF
+      - if: matrix.arch == 'armv7'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GHCR_TOKEN }}
+      - *require-private
       - name: Build and push by digest (${{ matrix.platform }})
         id: build
         uses: docker/build-push-action@v6
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+          DOCKER_BUILD_SUMMARY: "false"
         with:
           context: src
+          build-contexts: ${{ matrix.contexts }}
           platforms: ${{ matrix.platform }}
-          outputs: type=image,name=ghcr.io/${{ github.repository_owner }}/kariz,push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           provenance: false
           sbom: false
           labels: |
             org.opencontainers.image.version=${{ needs.plan.outputs.version }}
             org.opencontainers.image.revision=${{ needs.plan.outputs.tag }}
       - name: Save the digest
+        shell: bash
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           mkdir -p /tmp/digests
-          echo "${{ steps.build.outputs.digest }}" > "/tmp/digests/${{ matrix.arch }}"
+          echo "$DIGEST" > "/tmp/digests/${{ matrix.arch }}"
       - uses: actions/upload-artifact@v4
         with:
           name: digest-${{ matrix.arch }}
@@ -249,7 +335,8 @@ jobs:
   publish:
     needs: [plan, build]
     if: needs.plan.outputs.build == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -262,6 +349,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GHCR_TOKEN }}
+      - *require-private
       - name: Create the multi-platform manifest
         shell: bash
         env:
@@ -269,17 +357,22 @@ jobs:
           LATEST: ${{ needs.plan.outputs.latest }}
         run: |
           set -euo pipefail
-          refs=""
-          for arch in amd64 arm64; do
+          refs=()
+          for arch in amd64 arm64 armv7; do
             digest=$(cat "digests/$arch")
-            test -n "$digest"
-            refs="$refs $IMAGE@$digest"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            refs+=("$IMAGE@$digest")
           done
+          # Verify the index, including the 32-bit ARM variant, before tagging it.
+          docker buildx imagetools create --dry-run "${refs[@]}" | jq -e '
+            [.manifests[].platform | .os + "/" + .architecture +
+              (if .architecture == "arm" then "/" + .variant else "" end)]
+            | sort == ["linux/amd64", "linux/arm/v7", "linux/arm64"]'
           tags=(-t "$IMAGE:$VERSION")
           if [ "$LATEST" = "true" ]; then
             tags+=(-t "$IMAGE:latest")
           fi
-          docker buildx imagetools create "${tags[@]}" $refs
+          docker buildx imagetools create "${tags[@]}" "${refs[@]}"
           echo "published ${tags[*]}"
       - name: Show the manifest
         shell: bash
